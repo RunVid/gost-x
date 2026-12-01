@@ -27,6 +27,10 @@ const (
 	// healthyWindowFactor sets the healthy window to 2 × base (60 s).
 	healthyWindowFactor = 2
 	maxEjectionK        = ejectionMaxFactor
+	// Destination-failure ejections start at 10 × base (5 min) and double up
+	// to 60 × base (30 min).
+	exitEjectionFactor    = 10
+	exitEjectionMaxFactor = 60
 	// ejectionBaseEnvironment shortens every ejection period for real-binary
 	// contract tests.
 	ejectionBaseEnvironment = "PINE_GOST_EJECTION_BASE"
@@ -134,6 +138,8 @@ type ejectionStore struct {
 	generation uint64
 
 	base    time.Duration
+	exit    time.Duration
+	exitMax time.Duration
 	now     func() time.Time
 	after   func(time.Duration, func())
 	jitter  func(time.Duration) time.Duration
@@ -150,6 +156,8 @@ func newEjectionStore(limit int, base time.Duration) *ejectionStore {
 		limit:   limit,
 		base:    base,
 		max:     ejectionMaxFactor * base,
+		exit:    exitEjectionFactor * base,
+		exitMax: exitEjectionMaxFactor * base,
 		healthy: healthyWindowFactor * base,
 		now:     time.Now,
 		after:   func(d time.Duration, f func()) { time.AfterFunc(d, f) },
@@ -270,7 +278,7 @@ func (s *ejectionStore) eject(route incarnation, info routeInfo, hop []incarnati
 	if Escalation {
 		s.decayLocked(record, now)
 		record.k = min(record.k+1, maxEjectionK)
-		ttl = min(time.Duration(record.k)*s.base, s.max)
+		ttl = s.ejectionTime(reason, record.k)
 		ttl += s.jitter(ttl / 10)
 	} else {
 		// #8: a fixed ejection, no cap.
@@ -286,6 +294,18 @@ func (s *ejectionStore) eject(route incarnation, info routeInfo, hop []incarnati
 
 	s.after(ttl, func() { s.restore(route, generation) })
 	return true
+}
+
+// ejectionTime is the k-th ejection's length before jitter.
+func (s *ejectionStore) ejectionTime(reason string, k int) time.Duration {
+	if reason != ReasonDestinationFailures {
+		return min(time.Duration(k)*s.base, s.max)
+	}
+	ttl := s.exit
+	for i := 1; i < k && ttl < s.exitMax; i++ {
+		ttl *= 2
+	}
+	return min(ttl, s.exitMax)
 }
 
 // withinCapLocked reports whether route may be ejected: it belongs to hop and

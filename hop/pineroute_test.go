@@ -439,21 +439,27 @@ const escalationHosts = 3
 
 // Production pattern 2026-10-04: one Oxylabs session answered reply 4 after
 // ~3 s for every host, so each new host on the Computer waited for it first.
+// A refused CONNECT (reply 5) that another route completes quarantines the
+// route at once; the other transient replies need escalationHosts hosts.
 func TestRouteFailingReachableHostsIsQuarantined(t *testing.T) {
 	for _, reply := range []uint8{3, 4, 5, 6} {
 		t.Run(fmt.Sprint(reply), func(t *testing.T) {
+			hosts := int32(escalationHosts)
+			if reply == 5 {
+				hosts = 1
+			}
 			id := fmt.Sprintf("%d-%d", reply, time.Now().UnixNano())
 			broken := &everythingTransport{err: socksReply(reply)}
 			second := &refusingTransport{}
 			primary := pineNode("er_broken_exit_"+id, broken)
 			r := newTestRouter(primary, pineNode("er_second_"+id, second), backupNode("er_fallback_"+id, &refusingTransport{}))
 
-			for i := 1; i <= escalationHosts; i++ {
+			for i := int32(1); i <= hosts; i++ {
 				if err := dial(t, r, fmt.Sprintf("site-%d-%s.example:443", i, id)); err != nil {
 					t.Fatalf("host %d did not fail over: %v", i, err)
 				}
 			}
-			if broken.connects.Load() != escalationHosts || primary.Marker().Count() != 0 {
+			if broken.connects.Load() != hosts || primary.Marker().Count() != 0 {
 				t.Fatalf("primary connects=%d marker=%d before quarantine", broken.connects.Load(), primary.Marker().Count())
 			}
 			for i := 0; i < 5; i++ {
@@ -461,11 +467,11 @@ func TestRouteFailingReachableHostsIsQuarantined(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if broken.connects.Load() != escalationHosts {
+			if broken.connects.Load() != hosts {
 				t.Fatal("quarantined route was still tried first for new hosts")
 			}
-			if second.connects.Load() != escalationHosts+5 {
-				t.Fatalf("second primary served %d, want %d", second.connects.Load(), escalationHosts+5)
+			if second.connects.Load() != hosts+5 {
+				t.Fatalf("second primary served %d, want %d", second.connects.Load(), hosts+5)
 			}
 		})
 	}

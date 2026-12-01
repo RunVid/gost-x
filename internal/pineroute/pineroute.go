@@ -7,7 +7,8 @@
 // A managed route that keeps failing destinations which another route then
 // reaches at the same address is itself broken, for example a residential
 // exit that answers "host unreachable" for everything. Once that happens for
-// enough distinct hosts in a short window, the route is ejected (see
+// enough distinct hosts in a short window, or once for a refused CONNECT,
+// the route is ejected (see
 // ejection.go): selection prefers the other routes while any of them is
 // usable, and falls back to the ejected route rather than failing when none
 // is.
@@ -29,14 +30,15 @@ import (
 )
 
 const (
-	replyNotAllowed = 2
+	replyNotAllowed        = 2
+	replyConnectionRefused = 5
 
-	// A repeated refusal of the same route and destination doubles the TTL
-	// up to the class's cap; a success for the pair resets it.
+	// A repeated policy refusal of the same route and destination doubles the
+	// TTL up to its cap; transient refusals keep a fixed TTL. A success for
+	// the pair resets it.
 	refusalTTL        = 10 * time.Minute
 	refusalTTLCap     = 6 * time.Hour
 	transientTTL      = 30 * time.Second
-	transientTTLCap   = 2 * time.Minute
 	refusalCacheLimit = 4096
 	escalationWindow  = 30 * time.Second
 	escalationHosts   = 3
@@ -273,7 +275,7 @@ func classTTL(class refusalClass) (base, limit time.Duration) {
 	if class == classPolicy {
 		return refusalTTL, refusalTTLCap
 	}
-	return transientTTL, transientTTLCap
+	return transientTTL, transientTTL
 }
 
 type endpointKey struct {
@@ -421,6 +423,7 @@ type suspect struct {
 	host   string
 	dialed string
 	at     time.Time
+	reply  uint8
 }
 
 func transientDestinationReply(network string, err error) bool {
@@ -449,15 +452,19 @@ func NoteSuspect(ctx context.Context, node *chain.Node, network, address, dialed
 		RequestCanceled(ctx, err) {
 		return
 	}
+	var reply socks5ReplyError
+	errors.As(err, &reply)
 	a.mu.Lock()
-	a.suspects = append(a.suspects, suspect{route: route, info: nodeRouteInfo(node), host: host, dialed: network + "/" + dialed, at: time.Now()})
+	a.suspects = append(a.suspects, suspect{route: route, info: nodeRouteInfo(node), host: host,
+		dialed: network + "/" + dialed, at: time.Now(), reply: reply.SOCKS5ReplyCode()})
 	a.mu.Unlock()
 }
 
 // BlameSuspects is called after winner connected network/dialed for the
 // request in ctx. Earlier suspects that failed the same dialed address on
 // another route are charged; enough distinct hosts within escalationWindow
-// eject the route, subject to the ejection cap.
+// eject the route, subject to the ejection cap. With escalation, one refused
+// CONNECT (reply 5) that another route then completes is enough.
 func BlameSuspects(ctx context.Context, winner *chain.Node, network, dialed string) {
 	a, _ := ctx.Value(attemptsKey{}).(*attempts)
 	if a == nil || winner == nil {
@@ -477,7 +484,7 @@ func BlameSuspects(ctx context.Context, winner *chain.Node, network, dialed stri
 		if s.dialed != target || s.route == winnerRoute {
 			continue
 		}
-		if defaultEscalations.charge(s.route, s.host, s.at, now) {
+		if Escalation && s.reply == replyConnectionRefused || defaultEscalations.charge(s.route, s.host, s.at, now) {
 			defaultEjections.eject(s.route, s.info, hopOf(ctx, s.route), ReasonDestinationFailures)
 		} else {
 			defaultEjections.noteBad(s.route)
