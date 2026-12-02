@@ -354,6 +354,50 @@ func TestSuspectsRequireSameDialedAddressAndLiveRequest(t *testing.T) {
 	BlameSuspects(ctx, nil, "tcp", "x:443")
 }
 
+// One refused CONNECT that another route completes for the same request is
+// enough to eject the refusing route; other transient replies still need
+// escalationHosts distinct hosts, and the fixed rules keep the old threshold.
+func TestRefusedConnectEjectsOnTheFirstFailover(t *testing.T) {
+	restore := SetTimingForTest(defaultEjectionBase, time.Second)
+	defer restore()
+	for i, tc := range []struct {
+		name       string
+		reply      uint8
+		escalation bool
+		ejected    bool
+	}{
+		{"refused", 5, true, true},
+		{"host unreachable needs more hosts", 4, true, false},
+		{"refused under the fixed rules", 5, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := Escalation
+			Escalation = tc.escalation
+			defer func() { Escalation = previous }()
+			failed, winner := pineNode(fmt.Sprintf("er_first_refusal_%d", i)), pineNode(fmt.Sprintf("er_first_winner_%d", i))
+			ctx := WithAttempts(context.Background())
+			NoteHop(ctx, []*chain.Node{failed, winner, pineNode("er_first_c"), pineNode("er_first_d")})
+			NoteSuspect(ctx, failed, "tcp", "site.example:443", "site.example:443", replyError(tc.reply))
+			BlameSuspects(ctx, winner, "tcp", "site.example:443")
+			if got := Ejected(failed); got != tc.ejected {
+				t.Fatalf("refusing route ejected=%t, want %t", got, tc.ejected)
+			}
+			if Ejected(winner) {
+				t.Fatal("the route that reached the site was ejected")
+			}
+		})
+	}
+	// A site that refuses every route convicts none of them: nothing else
+	// reached it, so BlameSuspects never runs for the request.
+	refused := pineNode("er_site_refuses_all")
+	ctx := WithAttempts(context.Background())
+	NoteHop(ctx, []*chain.Node{refused, pineNode("er_site_b"), pineNode("er_site_c"), pineNode("er_site_d")})
+	NoteSuspect(ctx, refused, "tcp", "blocked.example:443", "blocked.example:443", replyError(5))
+	if Ejected(refused) {
+		t.Fatal("a refusal nobody else got past ejected the route")
+	}
+}
+
 func TestOnlyManagedTransientRepliesBecomeSuspects(t *testing.T) {
 	direct := chain.NewNode("direct", "", chain.MetadataNodeOption(mdx.NewMetadata(map[string]any{"pine_route_kind": "direct"})))
 	unnamed := chain.NewNode("unnamed", "proxy.example:1080")
@@ -402,7 +446,7 @@ func TestRepeatRefusalDoublesTTLUpToTheCap(t *testing.T) {
 		base, cap time.Duration
 	}{
 		{classPolicy, refusalTTL, refusalTTLCap},
-		{classTransient, transientTTL, transientTTLCap},
+		{classTransient, transientTTL, transientTTL}, // transient refusals never double
 	} {
 		cache := newRefusalCache(8)
 		route := routeKey{managedID: "route"}

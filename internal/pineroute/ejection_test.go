@@ -89,6 +89,29 @@ func TestEjectionEscalatesUpToTheCap(t *testing.T) {
 	}
 }
 
+// A route convicted by another route reaching the same address is a dead or
+// dying exit: its ejections start at 5 min and double up to 30 min.
+func TestDestinationFailureEjectionsStartLongAndDouble(t *testing.T) {
+	store, clock := newTestEjectionStore(t, 16)
+	hop := testHop(4)
+	route := hop[0]
+	for i, want := range []time.Duration{5 * time.Minute, 10 * time.Minute, 20 * time.Minute, 30 * time.Minute, 30 * time.Minute} {
+		if !store.eject(route, routeInfo{}, hop, ReasonDestinationFailures) {
+			t.Fatalf("ejection %d refused", i+1)
+		}
+		if got := clock.events[len(clock.events)-1]; got.K != i+1 || got.TTL != want {
+			t.Fatalf("ejection %d: %+v, want ttl %s", i+1, got, want)
+		}
+		if !store.ejected(route, clock.now.Add(want-time.Second)) {
+			t.Fatalf("ejection %d ended before %s", i+1, want)
+		}
+		clock.now = clock.now.Add(want)
+		clock.fire()
+		// Refused again right after the restore: no healthy window, k keeps growing.
+		clock.now = clock.now.Add(10 * time.Second)
+	}
+}
+
 func TestEjectionDecaysPerHealthyWindow(t *testing.T) {
 	store, clock := newTestEjectionStore(t, 16)
 	hop := testHop(4)
@@ -104,7 +127,7 @@ func TestEjectionDecaysPerHealthyWindow(t *testing.T) {
 	// Two full healthy windows since the restore: k 3 → 1, then +1.
 	clock.now = clock.now.Add(2*healthyWindowFactor*defaultEjectionBase + time.Second)
 	store.eject(route, routeInfo{}, hop, ReasonDestinationFailures)
-	if got := clock.events[len(clock.events)-1]; got.K != 2 || got.TTL != 2*defaultEjectionBase {
+	if got := clock.events[len(clock.events)-1]; got.K != 2 || got.TTL != 10*time.Minute {
 		t.Fatalf("after decay: %+v, want k=2", got)
 	}
 	clock.now = clock.now.Add(store.entries[route].ttl)
@@ -112,7 +135,7 @@ func TestEjectionDecaysPerHealthyWindow(t *testing.T) {
 	// A long healthy period resets k completely.
 	clock.now = clock.now.Add(time.Hour)
 	store.eject(route, routeInfo{}, hop, ReasonDestinationFailures)
-	if got := clock.events[len(clock.events)-1]; got.K != 1 || got.TTL != defaultEjectionBase {
+	if got := clock.events[len(clock.events)-1]; got.K != 1 || got.TTL != 5*time.Minute {
 		t.Fatalf("after a healthy hour: %+v, want k=1", got)
 	}
 }
